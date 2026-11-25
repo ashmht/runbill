@@ -1,32 +1,111 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Runbill | Workspace</title>
-<style>body{font:17px system-ui;background:#f8f8f3;color:#142f2c;max-width:800px;margin:7vh auto;padding:1rem}h1{font-size:3rem;margin:.2em 0}aside{display:flex;gap:2rem;flex-wrap:wrap;background:#164e47;color:white;padding:1.5rem;border-radius:12px}strong{display:block;font:2rem monospace}button{background:white;color:inherit;border:1px solid #889e97;border-radius:6px;padding:.7em;margin:.25em;cursor:pointer}details{padding:1em;border-bottom:1px solid #bbc8c4}summary{cursor:pointer}#error{color:#982909}</style>
-<h1>Runbill</h1><p id="plan"></p><aside id="balance"></aside><h2>Workspace controls</h2>
-<button id="buy">Activate Team</button><button id="race">Start two agents</button><button id="price">Publish price v2</button>
-<p id="error" role="alert"></p><h2>Run history</h2><section id="history"></section>
-<script>
-const el=id=>document.getElementById(id);
-const dollars=m=>'$'+(m/1e6).toFixed(2);
-async function post(path){
- const r=await fetch('/'+path,{method:'POST',headers:{'X-Runbill':'demo'}});
- if(!r.ok)throw Error(await r.text());
-}
-async function refresh(){
- const s=await (await fetch('/state')).json();
- el('plan').textContent=(s.team?'Team · premium model enabled':'Free · activate Team to use the premium model')+' · Current price v'+s.version;
- el('balance').innerHTML=['available','reserved','spent'].map(k=>'<div>'+k+'<strong>'+dollars(s[k])+'</strong></div>').join('');
- el('history').replaceChildren();
- for(const r of s.runs){
- const d=document.createElement('details'), title=document.createElement('summary'), p=document.createElement('p');
- title.textContent=r.id+' · '+(!r.admitted?'Declined':r.charge===null?'Reserved '+dollars(r.hold):'Charged '+dollars(r.charge));
- p.textContent='Quoted v'+r.version+' · '+r.input_rate+' µUSD/input token · '+r.output_rate+' µUSD/output token'+(r.charge===null?'':' · '+r.inputs+' input + '+r.outputs+' output tokens = '+dollars(r.charge));
- d.append(title,p);
- if(r.admitted){const b=document.createElement('button'); b.textContent=r.charge===null?'Deliver final usage':'Replay final usage';b.onclick=()=>act(()=>post('settle/'+r.id));d.append(b)}
- el('history').append(d);
- }
-}
-async function act(f){try{el('error').textContent='';await f();await refresh()}catch(e){el('error').textContent=e.message}}
-el('buy').onclick=()=>act(()=>post('checkout'));
-el('price').onclick=()=>act(()=>post('reprice'));
-el('race').onclick=()=>act(()=>Promise.all(['a','b'].map(k=>post('reserve/'+k+'-'+crypto.randomUUID()))));
-refresh();
-</script></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Runbill | Workspace</title>
+  <style>
+    body { font: 17px system-ui; background: #f8f8f3; color: #142f2c; max-width: 800px; margin: 7vh auto; padding: 1rem; }
+    h1 { font-size: 3rem; margin: .2em 0; }
+    aside { display: flex; gap: 2rem; flex-wrap: wrap; background: #164e47; color: white; padding: 1.5rem; border-radius: 12px; }
+    strong { display: block; font: 2rem monospace; }
+    button { background: white; color: inherit; border: 1px solid #889e97; border-radius: 6px; padding: .7em; margin: .25em; cursor: pointer; }
+    details { padding: 1em; border-bottom: 1px solid #bbc8c4; }
+    summary { cursor: pointer; }
+    #error { color: #982909; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Runbill</h1>
+    <p id="plan"></p>
+    <aside aria-label="Workspace budget">
+      <div>Available<strong id="available"></strong></div>
+      <div>Reserved<strong id="reserved"></strong></div>
+      <div>Spent<strong id="spent"></strong></div>
+    </aside>
+    <h2>Workspace controls</h2>
+    <button id="buy">Activate Team</button>
+    <button id="race">Start two agents</button>
+    <button id="price">Publish price v2</button>
+    <p id="error" role="alert"></p>
+    <h2>Run history</h2>
+    <section id="history"></section>
+  </main>
+  <script>
+    const element = id => document.getElementById(id);
+    const dollars = micros => '$' + (micros / 1_000_000).toFixed(2);
+
+    async function post(path, usage) {
+      const response = await fetch('/' + path, {
+        method: 'POST',
+        headers: { 'X-Runbill': 'demo', 'Prefer': 'return=minimal', 'Content-Type': 'application/json' },
+        body: JSON.stringify(usage),
+      });
+      // Declined reservations are persisted and displayed in the refreshed history.
+      if (path.startsWith('reserve/') && response.status === 409) return;
+      if (!response.ok) throw new Error(await response.text());
+    }
+
+    function receipt(run) {
+      const details = document.createElement('details');
+      const title = document.createElement('summary');
+      let status = 'Declined';
+      if (run.admitted) {
+        status = run.charge === null ? 'Reserved ' + dollars(run.hold) : 'Charged ' + dollars(run.charge);
+      }
+      title.textContent = run.id + ' · ' + status;
+      const quote = document.createElement('p');
+      quote.textContent = 'Quoted v' + run.version + ' · ' + run.input_rate + ' µUSD/input token · ' +
+        run.output_rate + ' µUSD/output token';
+      details.append(title, quote);
+      if (!run.admitted) return details;
+
+      if (run.charge !== null) {
+        const usage = document.createElement('p');
+        usage.textContent = run.inputs + ' input × ' + run.input_rate + ' + ' +
+          run.outputs + ' output × ' + run.output_rate + ' = ' + run.charge + ' µUSD';
+        details.append(usage);
+      }
+      const settle = document.createElement('button');
+      settle.textContent = run.charge === null ? 'Deliver final usage' : 'Replay final usage';
+      settle.onclick = () => act(() => post('settle/' + run.id, {
+        inputs: run.inputs ?? 17_000,
+        outputs: run.outputs ?? 12_000,
+      }));
+      details.append(settle);
+      return details;
+    }
+
+    async function refresh() {
+      const response = await fetch('/state');
+      if (!response.ok) throw new Error(await response.text());
+      const workspace = await response.json();
+      const plan = workspace.team ? 'Team · premium model enabled' : 'Free · activate Team to use the premium model';
+      element('plan').textContent = plan + ' · Current price v' + workspace.version;
+      for (const field of ['available', 'reserved', 'spent']) {
+        element(field).textContent = dollars(workspace[field]);
+      }
+      element('history').replaceChildren(...workspace.runs.map(receipt));
+    }
+
+    async function act(action) {
+      try {
+        element('error').textContent = '';
+        await action();
+        await refresh();
+      } catch (error) {
+        element('error').textContent = error.message;
+      }
+    }
+
+    element('buy').onclick = () => act(() => post('checkout'));
+    element('price').onclick = () => act(() => post('reprice'));
+    element('race').onclick = () => act(() => Promise.all([
+      post('reserve/a-' + crypto.randomUUID()),
+      post('reserve/b-' + crypto.randomUUID()),
+    ]));
+    refresh().catch(error => { element('error').textContent = error.message; });
+  </script>
+</body>
+</html>

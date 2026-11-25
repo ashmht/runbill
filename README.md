@@ -17,4 +17,34 @@ Prices are integer microdollars per token. The model simulator permits at most 2
 ## Failure and scale boundaries
 SQLite transactions roll back interrupted writes. A crash after inference and before settlement leaves the reservation open. The simulator allows the operator to redeliver final usage after restart. A live provider integration would need durable request IDs and reconciliation against provider usage before releasing ambiguous holds.
 
-This is a single-workspace loopback demo. Checkout and inference are simulated. SQLite serializes writers across the database and balance queries aggregate run history. For higher throughput, maintain budget counters transactionally per workspace, partition by workspace, and independently reconcile counters to the run history. Test one hot workspace separately from aggregate throughput.
+This is a single-workspace loopback demo. Checkout and inference are simulated. SQLite serializes writers across the database. Separate workspace partitions could increase aggregate throughput while retaining one serialization point per budget. The contention test exercises one hot budget.
+
+## Verify locally
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked
+python3 tests/http_contract.py
+```
+
+## Billing contract
+
+A run ID is the idempotency key for admission and final usage. Send `X-Runbill: demo` on POST requests. Add `Prefer: return=minimal` for a 204 acknowledgement on success. In this mode a declined reservation returns 409, including on replay. The default response includes the full workspace snapshot for existing clients.
+
+| Request | Outcome |
+| --- | --- |
+| `POST /reserve/{id}` | Persist the first decision and quote. An identical retry returns the same admission decision in run history. |
+| `POST /settle/{id}` with `{"inputs":17000,"outputs":12000}` | Settle once, using the quoted rates. A matching replay succeeds. |
+| Settlement with different counts, or settlement of a declined run | Return 409 and keep the original decision and charge. |
+| Unknown run, malformed JSON, out-of-range usage | Return 404, 400, or 422 respectively. |
+| Database busy beyond the writer timeout | Return 503. Retry with the same run ID and payload. |
+
+## Budget integrity and recovery
+
+Admission reads two counters under the writer lock. Database triggers update the counters in the same statement as the run record. A failed counter write rolls back the run change. The first startup on a legacy database backfills counters and installs the triggers in one transaction. Later startups check the schema version.
+
+Run `cargo run -- --reconcile runbill.sqlite` to independently sum the run history and compare it with the counters in a single read snapshot. A mismatch returns a nonzero exit code. Preserve the database and investigate the affected records before attempting a repair. The command opens the database read-only.
+
+The integration tests cover concurrent admission, conflicting final deliveries, zero-cost settlement, injected write failure, restart, legacy migration, and counter drift. The bill explorer reads full history. A large deployment would need pagination and bounded read latency, and workload measurements across many workspaces before choosing a partitioning scheme.
