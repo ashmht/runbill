@@ -1,8 +1,24 @@
 name: Rust tests
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo test -- --nocapture
+      - uses: actions/checkout@v6
+      - run: cargo generate-lockfile
+      - run: cargo fmt --all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formatted-source
+          path: |
+            Cargo.lock
+            src/*.rs
+            tests/*.rs
+          retention-days: 1
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked
+      - run: python3 tests/http.py
