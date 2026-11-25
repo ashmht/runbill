@@ -1,71 +1,131 @@
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde_json::{json, Value};
+//! Transactional reservations and usage settlement for one AI workspace.
+//! Amounts are integer USD microdollars. A run ID identifies one immutable admission decision.
+
+mod report;
+pub use report::{reconcile, snapshot, Run, Workspace};
+
 use std::{path::Path, time::Duration};
 
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use thiserror::Error;
+
+const TOKEN_LIMIT: i64 = 20_000;
+pub type Result<T> = std::result::Result<T, BillingError>;
+
+#[derive(Debug, Error)]
+pub enum BillingError {
+    #[error("run ID must be 1 to 64 ASCII letters, digits or hyphens")]
+    InvalidId,
+    #[error("token counts must be between zero and 20000")]
+    InvalidUsage,
+    #[error("unknown run")]
+    UnknownRun,
+    #[error("run was declined")]
+    Declined,
+    #[error("final usage differs from the recorded settlement")]
+    ConflictingUsage,
+    #[error("unsupported database schema version {0}")]
+    SchemaVersion(i64),
+    #[error("billing database failed")]
+    Database(#[from] rusqlite::Error),
+}
 
 pub fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(10))?;
-    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    db.execute_batch("PRAGMA foreign_keys = ON")?;
     Ok(db)
 }
 
-pub fn init(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("schema.sql"))?;
+/// Upgrade legacy databases atomically before accepting requests.
+pub fn init(db: &mut Connection) -> Result<()> {
+    db.execute_batch("PRAGMA journal_mode = WAL")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
+        0 => {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.execute_batch(include_str!("budget.sql"))?;
+        }
+        1 => {}
+        version => return Err(BillingError::SchemaVersion(version)),
+    }
+    tx.commit()?;
     Ok(())
 }
 
 pub fn checkout(db: &Connection) -> Result<()> {
-    db.execute("UPDATE workspace SET team=1 WHERE team=0", [])?;
+    db.execute("UPDATE workspace SET team = 1 WHERE team = 0", [])?;
     Ok(())
 }
 
 pub fn reprice(db: &Connection) -> Result<()> {
-    db.execute("INSERT OR IGNORE INTO price VALUES(2,20,60)", [])?;
+    db.execute("INSERT OR IGNORE INTO price VALUES (2, 20, 60)", [])?;
     Ok(())
 }
 
-// Each run requests at most 20k input and 20k output tokens.
-pub fn reserve(db: &mut Connection, id: &str) -> Result<bool> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(prior) = tx.query_row("SELECT admitted FROM run WHERE id=?",[id],|r| r.get::<_,bool>(0)).optional()? {
-        return Ok(prior);
+fn validate_id(id: &str) -> Result<()> {
+    if (1..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        Ok(())
+    } else {
+        Err(BillingError::InvalidId)
     }
-    let (team, free): (bool,i64) = tx.query_row("SELECT team,budget-spent-reserved FROM balance",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let (version, hold): (i64,i64) = tx.query_row("SELECT version,20000*(input_rate+output_rate) FROM price ORDER BY version DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let admitted = team && free >= hold;
-    tx.execute("INSERT INTO run(id,version,hold,admitted) VALUES(?,?,?,?)",params![id,version,hold,admitted])?;
+}
+
+/// Store the first admission decision, including a decline. Replays return that decision.
+pub fn reserve(db: &mut Connection, id: &str) -> Result<bool> {
+    validate_id(id)?;
+    // Take the writer lock *before* reading capacity so another admission cannot use it.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let prior = tx.query_row("SELECT admitted FROM run WHERE id = ?", [id], |row| row.get(0)).optional()?;
+    if let Some(decision) = prior {
+        return Ok(decision);
+    }
+
+    let (team, available): (bool, i64) = tx.query_row(
+        "SELECT team, budget - spent - reserved FROM workspace JOIN budget_usage USING (id)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let (version, hold): (i64, i64) = tx.query_row(
+        "SELECT version, ? * (input_rate + output_rate) FROM price ORDER BY version DESC LIMIT 1",
+        [TOKEN_LIMIT], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let admitted = team && available >= hold;
+    tx.execute(
+        "INSERT INTO run (id, version, hold, admitted) VALUES (?, ?, ?, ?)",
+        params![id, version, hold, admitted],
+    )?;
     tx.commit()?;
     Ok(admitted)
 }
 
-pub fn settle(db: &mut Connection,id:&str,inputs:i64,outputs:i64)->Result<i64>{
-    if !(0..=20000).contains(&inputs) || !(0..=20000).contains(&outputs){
-        return Err("usage outside authorized token limits".into());
+/// Apply final usage at the price pinned at admission. Identical replays return the stored charge.
+pub fn settle(db: &mut Connection, id: &str, inputs: i64, outputs: i64) -> Result<i64> {
+    validate_id(id)?;
+    if !(0..=TOKEN_LIMIT).contains(&inputs) || !(0..=TOKEN_LIMIT).contains(&outputs) {
+        return Err(BillingError::InvalidUsage);
     }
-    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (old_in,old_out,amount):(Option<i64>,Option<i64>,i64)=tx.query_row(
-        "SELECT inputs,outputs,?2*input_rate+?3*output_rate FROM run JOIN price USING(version) WHERE id=?1 AND admitted=1",
-        params![id,inputs,outputs],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-    if old_in.is_some() && (old_in!=Some(inputs)||old_out!=Some(outputs)){
-        return Err("conflicting final usage for run".into());
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (admitted, old_inputs, old_outputs, charge, quoted_cost) = tx.query_row(
+        "SELECT admitted, inputs, outputs, charge, ?2 * input_rate + ?3 * output_rate
+         FROM run JOIN price USING (version) WHERE id = ?1",
+        params![id, inputs, outputs],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?,
+            row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?)),
+    ).optional()?.ok_or(BillingError::UnknownRun)?;
+    if !admitted {
+        return Err(BillingError::Declined);
     }
-    tx.execute("UPDATE run SET inputs=?,outputs=?,charge=? WHERE id=? AND charge IS NULL",params![inputs,outputs,amount,id])?;
+    if let Some(amount) = charge {
+        return if old_inputs == Some(inputs) && old_outputs == Some(outputs) {
+            Ok(amount)
+        } else {
+            Err(BillingError::ConflictingUsage)
+        };
+    }
+    tx.execute(
+        "UPDATE run SET inputs = ?, outputs = ?, charge = ? WHERE id = ?",
+        params![inputs, outputs, quoted_cost, id],
+    )?;
     tx.commit()?;
-    Ok(amount)
-}
-
-pub fn snapshot(db:&mut Connection)->Result<Value>{
-    let tx=db.transaction()?;
-    let (team,budget,reserved,spent):(bool,i64,i64,i64)=tx.query_row("SELECT * FROM balance",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    let mut stmt=tx.prepare("SELECT id,admitted,version,input_rate,output_rate,inputs,outputs,charge,hold FROM run JOIN price USING(version) ORDER BY run.rowid DESC")?;
-    let rows=stmt.query_map([],|r|Ok(json!({
-        "id":r.get::<_,String>(0)?, "admitted":r.get::<_,bool>(1)?, "version":r.get::<_,i64>(2)?,
-        "input_rate":r.get::<_,i64>(3)?, "output_rate":r.get::<_,i64>(4)?,
-        "inputs":r.get::<_,Option<i64>>(5)?, "outputs":r.get::<_,Option<i64>>(6)?,
-        "charge":r.get::<_,Option<i64>>(7)?, "hold":r.get::<_,i64>(8)?
-    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let version:i64=tx.query_row("SELECT max(version) FROM price",[],|r|r.get(0))?;
-    Ok(json!({"team":team,"available":budget-reserved-spent,"reserved":reserved,"spent":spent,"runs":rows,"version":version}))
+    Ok(quoted_cost)
 }

@@ -7,7 +7,7 @@
 const el=id=>document.getElementById(id);
 const dollars=m=>'$'+(m/1e6).toFixed(2);
 async function post(path){
- const r=await fetch('/'+path,{method:'POST',headers:{'X-Runbill':'demo'}});
+ const r=await fetch('/'+path,{method:'POST',headers:{'X-Runbill':'demo','Prefer':'return=minimal'}});
  if(!r.ok)throw Error(await r.text());
 }
 async function refresh(){
