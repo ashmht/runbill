@@ -76,18 +76,24 @@ pub fn reserve(db: &mut Connection, id: &str) -> Result<bool> {
     validate_id(id)?;
     // Take the writer lock *before* reading capacity so another admission cannot use it.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let prior = tx.query_row("SELECT admitted FROM run WHERE id = ?", [id], |row| row.get(0)).optional()?;
+    let prior = tx
+        .query_row("SELECT admitted FROM run WHERE id = ?", [id], |row| {
+            row.get(0)
+        })
+        .optional()?;
     if let Some(decision) = prior {
         return Ok(decision);
     }
 
     let (team, available): (bool, i64) = tx.query_row(
         "SELECT team, budget - spent - reserved FROM workspace JOIN budget_usage USING (id)",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let (version, hold): (i64, i64) = tx.query_row(
         "SELECT version, ? * (input_rate + output_rate) FROM price ORDER BY version DESC LIMIT 1",
-        [TOKEN_LIMIT], |row| Ok((row.get(0)?, row.get(1)?)),
+        [TOKEN_LIMIT],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let admitted = team && available >= hold;
     tx.execute(
@@ -98,6 +104,14 @@ pub fn reserve(db: &mut Connection, id: &str) -> Result<bool> {
     Ok(admitted)
 }
 
+struct Settlement {
+    admitted: bool,
+    inputs: Option<i64>,
+    outputs: Option<i64>,
+    charge: Option<i64>,
+    quoted_cost: i64,
+}
+
 /// Apply final usage at the price pinned at admission. Identical replays return the stored charge.
 pub fn settle(db: &mut Connection, id: &str, inputs: i64, outputs: i64) -> Result<i64> {
     validate_id(id)?;
@@ -105,18 +119,28 @@ pub fn settle(db: &mut Connection, id: &str, inputs: i64, outputs: i64) -> Resul
         return Err(BillingError::InvalidUsage);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (admitted, old_inputs, old_outputs, charge, quoted_cost) = tx.query_row(
-        "SELECT admitted, inputs, outputs, charge, ?2 * input_rate + ?3 * output_rate
-         FROM run JOIN price USING (version) WHERE id = ?1",
-        params![id, inputs, outputs],
-        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?,
-            row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?)),
-    ).optional()?.ok_or(BillingError::UnknownRun)?;
-    if !admitted {
+    let run = tx
+        .query_row(
+            "SELECT admitted, inputs, outputs, charge, ?2 * input_rate + ?3 * output_rate
+             FROM run JOIN price USING (version) WHERE id = ?1",
+            params![id, inputs, outputs],
+            |row| {
+                Ok(Settlement {
+                    admitted: row.get(0)?,
+                    inputs: row.get(1)?,
+                    outputs: row.get(2)?,
+                    charge: row.get(3)?,
+                    quoted_cost: row.get(4)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(BillingError::UnknownRun)?;
+    if !run.admitted {
         return Err(BillingError::Declined);
     }
-    if let Some(amount) = charge {
-        return if old_inputs == Some(inputs) && old_outputs == Some(outputs) {
+    if let Some(amount) = run.charge {
+        return if run.inputs == Some(inputs) && run.outputs == Some(outputs) {
             Ok(amount)
         } else {
             Err(BillingError::ConflictingUsage)
@@ -124,8 +148,8 @@ pub fn settle(db: &mut Connection, id: &str, inputs: i64, outputs: i64) -> Resul
     }
     tx.execute(
         "UPDATE run SET inputs = ?, outputs = ?, charge = ? WHERE id = ?",
-        params![inputs, outputs, quoted_cost, id],
+        params![inputs, outputs, run.quoted_cost, id],
     )?;
     tx.commit()?;
-    Ok(quoted_cost)
+    Ok(run.quoted_cost)
 }
