@@ -19,9 +19,19 @@ SQLite transactions roll back interrupted writes. A crash after inference and be
 
 This is a single-workspace loopback demo. Checkout and inference are simulated. SQLite serializes writers across the database. Separate workspace partitions could increase aggregate throughput while retaining one serialization point per budget. The contention test exercises one hot budget.
 
+## Verify locally
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked
+python3 tests/http_contract.py
+```
+
 ## Billing contract
 
-A run ID is the idempotency key for admission and final usage. Send `X-Runbill: demo` on POST requests. Add `Prefer: return=minimal` for a 204 acknowledgement after a successful write. The default response includes the full workspace snapshot for existing clients.
+A run ID is the idempotency key for admission and final usage. Send `X-Runbill: demo` on POST requests. Add `Prefer: return=minimal` for a 204 acknowledgement on success. In this mode a declined reservation returns 409, including on replay. The default response includes the full workspace snapshot for existing clients.
 
 | Request | Outcome |
 | --- | --- |
