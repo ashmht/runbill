@@ -252,3 +252,26 @@ fn a_submitted_refund_is_polled_and_never_dispatched_again_while_settling() {
     );
     assert_eq!(whop.attempts.get(), 1);
 }
+
+#[test]
+fn a_pending_observation_cannot_clear_a_review_but_confirmation_can() {
+    let mut db = db();
+    let provider = Fake::default();
+    let id = approve(&mut db, &invoice(), day(AS_OF), "finance", Some("pay_demo"))
+        .unwrap()
+        .credit_id;
+
+    for (observation, expected) in [
+        (Some(Observation::Review), Delivery::Review),
+        (Some(Observation::Pending), Delivery::Review),
+        (None, Delivery::Review),
+        (
+            Some(Observation::Confirmed("rf_verified".into())),
+            Delivery::Confirmed("rf_verified".into()),
+        ),
+    ] {
+        *provider.observed.borrow_mut() = observation;
+        assert_eq!(deliver(&mut db, &id, &provider, || 100).unwrap(), expected);
+    }
+    assert_eq!(provider.attempts.get(), 0);
+}

@@ -39,7 +39,7 @@ impl Reply {
             {
                 503
             }
-            Database(_) | SchemaVersion(_) => 500,
+            Database(_) | SchemaVersion(_) | InvalidPrice => 500,
         };
         if status >= 500 {
             eprintln!("billing request failed: {error:?}");
