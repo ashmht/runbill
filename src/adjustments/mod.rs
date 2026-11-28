@@ -1,4 +1,5 @@
 //! Re-rate an issued metered invoice under the contract known on a given date.
+mod delivery;
 mod journal;
 pub mod whop;
 
@@ -8,10 +9,8 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use journal::{
-    approve, audit, deliver, open_journal, Approval, Delivery, Observation, RefundIntent,
-    RefundProvider,
-};
+pub use delivery::{deliver, Delivery, Observation, RefundIntent, RefundProvider};
+pub use journal::{approve, audit, open_journal, Approval};
 
 #[derive(Debug, Error)]
 pub enum Error {
