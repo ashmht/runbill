@@ -1,5 +1,42 @@
 # Runbill
-A Rust billing sandbox for an AI workspace. Two agents compete for the last dollar. Inspect the winner's quote, publish a new price, and deliver usage twice to see why the final charge is still $0.53.
+Runbill is a Rust billing workbench for metered products. Its contract adjustment workflow answers a finance question: a customer negotiated a lower price effective last month. Which usage changed, what credit is due, and has the customer received it?
+
+## Review a contract amendment
+
+The sample customer pays for records processed. The first 400 million records cost $12.50 per million. Another 800 million were originally billed at that rate. A December 2 amendment sets their price to $10 effective November 15. The original bill is $15,000, the revised bill is $13,000, and the credit is $2,000.
+
+```sh
+cargo run --locked --bin adjust -- review examples/metered-invoice.json 2026-12-02 > review.html
+cargo run --locked --bin adjust -- approve credits.sqlite examples/metered-invoice.json 2026-12-02 finance
+cargo run --locked --bin adjust -- audit credits.sqlite credit:inv_november:2026-12-02
+```
+
+Open `review.html` for the line comparison. Use `preview` instead of `review` for machine-readable JSON. Approving with no payment ID records an open invoice credit locally. Audit reads the evidence pinned at approval, reviewer, incremental amount, delivery state and provider reference. A later amendment can increase the cumulative credit. Approval subtracts earlier credits before recording the difference.
+
+### Whop sandbox
+
+For an invoice already collected through Whop, supply the matching sandbox payment ID as the final argument to `approve` in a fresh journal. The payment must belong to the specified sandbox account, carry the matching `metadata.billing_invoice`, and have the invoice's USD total. Use the corresponding invoice fixture and amount when preparing your sandbox payment. The adapter verifies the payment and its refundable balance before submitting the partial refund.
+
+```sh
+# Set WHOP_SANDBOX_API_KEY and WHOP_SANDBOX_ACCOUNT_ID locally.
+cargo run --locked --bin adjust -- approve paid.sqlite examples/metered-invoice.json 2026-12-02 finance pay_YOUR_PAYMENT
+cargo run --locked --bin adjust -- deliver-whop paid.sqlite credit:inv_november:2026-12-02
+cargo run --locked --bin adjust -- audit paid.sqlite credit:inv_november:2026-12-02
+```
+
+Repeat `deliver-whop` to reconcile. A successful POST acknowledges submission. Confirmation requires a succeeded refund with the same credit reference, payment, account, currency and amount. The adapter follows pagination and sends decimal major units using an exact JSON number. The sandbox key needs `payment:basic:read` and `payment:manage`.
+
+If a worker loses the response, it looks up the refund before retrying. The durable first-attempt timestamp and caller fingerprint bound retries to the original credential and the first 23 hours. Whop retains keys for 24 hours. After that cutoff, an ambiguous operation stays in review until the provider supplies matching evidence. A review record is inspectable with `audit`. An operator can investigate it using the credit and payment references. [Refund payment](https://docs.whop.com/api-reference/payments/refund-payment) · [Idempotent requests](https://docs.whop.com/developer/api/idempotency) · [List refunds](https://docs.whop.com/api-reference/refunds/list-refunds)
+
+### Scope and tradeoffs
+
+Each fixture represents one issued USD invoice line, one customer and one meter, using daily contract boundaries and one merchant per journal. A batch includes immutable usage event IDs, units and service dates. The engine deduplicates identical deliveries, rejects conflicting evidence, and reproduces the issued total before calculating a change. Rate selection uses service date and terms known as of the review date. It accumulates fractional cents across the invoice line, then rounds half up. Customer IDs, meters and contracts are independent of the payment provider.
+
+SQLite keeps the journal and approvals atomic on a single machine. The reviewer is a local operator label. A shared deployment would need authenticated approval, authoritative imports of signed contract terms and invoice/payment mappings, and regularly scheduled reconciliation. Tax adjustments, mixed currencies, partially paid invoices, debit notes, and payout settlement are outside this version. In particular, collecting an open invoice for its corrected balance requires the invoicing system to consume the recorded credit.
+
+## Workspace reservation demo
+
+A separate interactive example lets two agents compete for the remaining workspace budget. Inspect the winner's quote, publish a new price, and deliver usage twice to see the final charge of $0.53.
 
 ## Run locally
 Install stable Rust with Cargo and a C compiler (for bundled SQLite). From this directory:
