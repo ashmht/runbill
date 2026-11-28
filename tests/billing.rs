@@ -139,3 +139,21 @@ fn migration_backfills_legacy_holds_once_and_detects_drift() -> TestResult {
     assert!(!reconcile(&db)?);
     Ok(())
 }
+
+#[test]
+fn an_invalid_published_price_cannot_reserve_budget() -> TestResult {
+    let mut db = rusqlite::Connection::open_in_memory()?;
+    init(&mut db)?;
+    checkout(&db)?;
+    for (version, input_rate) in [(2, -1), (3, i64::MAX)] {
+        db.execute("INSERT INTO price VALUES (?, ?, 30)", (version, input_rate))?;
+        assert!(matches!(
+            reserve(&mut db, "unpriced"),
+            Err(BillingError::InvalidPrice)
+        ));
+    }
+    let state = snapshot(&mut db)?;
+    assert_eq!(state.reserved, 0);
+    assert!(state.runs.is_empty());
+    Ok(())
+}
