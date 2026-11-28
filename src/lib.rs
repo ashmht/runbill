@@ -1,6 +1,7 @@
 //! Transactional reservations and usage settlement for one AI workspace.
 //! Amounts are integer USD microdollars. A run ID identifies one immutable admission decision.
 
+pub mod adjustments;
 mod report;
 pub use report::{reconcile, snapshot, Run, Workspace};
 
