@@ -1,9 +1,31 @@
 # Runbill
-Runbill is a Rust billing workbench for metered products. Its contract adjustment workflow answers a finance question: a customer negotiated a lower price effective last month. Which usage changed, what credit is due, and has the customer received it?
+
+Runbill is a Rust billing workbench for metered products. It handles two decisions made at different times. Before a run starts, can the workspace afford it? After an invoice goes out, what credit does a backdated price change justify? In both cases, applying today's price to yesterday's usage can produce a plausible but incorrect bill.
+
+## Architecture
+
+The online reservation service and the invoice adjustment CLI are independently runnable. The service bills simulated token usage. The CLI takes an issued invoice, its usage batches and its contract history as inputs. They use separate SQLite databases. Exporting runs into invoices would require an integration between them.
+
+| Decision | What Runbill records | Why it records it there |
+| --- | --- | --- |
+| Admit a run | The first decision for the run ID, its price version and maximum cost, under the same writer lock as the budget check. | Two callers can see the same available dollar. Taking the lock before reading the balance gives only one of them the last affordable hold. |
+| Settle usage | One final pair of token counts and a charge calculated at the reserved price. | Publishing a new price while the run is in flight cannot change its bill. Identical retries return the charge, while conflicting counts surface an error. |
+| Approve a correction | The original invoice facts, the terms known on the review date, the reviewer and the incremental credit. | A later amendment can increase the total owed. Subtracting prior approvals in the same transaction prevents a second credit for the first amendment. |
+| Deliver a refund | A durable refund intent before contacting Whop, then the observed provider outcome. | The provider can accept a refund and the caller can lose the reply. Recording intent makes that ambiguity recoverable after restart. |
+
+SQLite gives each workflow one place to commit a financial decision and its evidence. The cost is one writer per database. Across the payment API, a local commit cannot establish that cash moved. Runbill reconciles by credit reference. If the outcome is still ambiguous after the safe retry window, finance must investigate.
+
+The two sets of invariants can be exercised independently. [Budget tests](tests/billing.rs) · [Amendment and refund recovery tests](tests/adjustments.rs)
 
 ## Review a contract amendment
 
-The sample customer pays for records processed. The first 400 million records cost $12.50 per million. Another 800 million were originally billed at that rate. A December 2 amendment sets their price to $10 effective November 15. The original bill is $15,000, the revised bill is $13,000, and the credit is $2,000.
+The December 1 invoice billed 1.2 billion records at $12.50 per million. On December 2, finance records a $10 rate effective November 15. The calculation selects terms by service date and uses the review date to determine which terms were known. Runbill must reproduce the issued $15,000 before it will calculate a credit. [Example invoice](examples/metered-invoice.json)
+
+| Service date | Units | As issued | After amendment | Credit |
+| --- | ---: | ---: | ---: | ---: |
+| Nov 14 | 400 million | $5,000 | $5,000 | $0 |
+| Nov 15 | 800 million | $10,000 | $8,000 | $2,000 |
+| **Total** | **1.2 billion** | **$15,000** | **$13,000** | **$2,000** |
 
 ```sh
 cargo run --locked --bin adjust -- review examples/metered-invoice.json 2026-12-02 > review.html
@@ -11,7 +33,7 @@ cargo run --locked --bin adjust -- approve credits.sqlite examples/metered-invoi
 cargo run --locked --bin adjust -- audit credits.sqlite credit:inv_november:2026-12-02
 ```
 
-Open `review.html` for the line comparison. Use `preview` instead of `review` for machine-readable JSON. Approving with no payment ID records an open invoice credit locally. Audit reads the evidence pinned at approval, reviewer, incremental amount, delivery state and provider reference. A later amendment can increase the cumulative credit. Approval subtracts earlier credits before recording the difference.
+Open `review.html` for the line comparison. Use `preview` instead of `review` for machine-readable JSON. Approving with no payment ID records an open invoice credit locally. Audit reads the evidence pinned at approval, reviewer, incremental amount, delivery state and provider reference.
 
 ### Whop sandbox
 
@@ -28,33 +50,32 @@ Repeat `deliver-whop` to reconcile. A successful POST acknowledges submission. C
 
 If a worker loses the response, it looks up the refund before retrying. The durable first-attempt timestamp and caller fingerprint bound retries to the original credential and the first 23 hours. Whop retains keys for 24 hours. After that cutoff, an ambiguous operation stays in review until the provider supplies matching evidence. A review record is inspectable with `audit`. An operator can investigate it using the credit and payment references. [Refund payment](https://docs.whop.com/api-reference/payments/refund-payment) · [Idempotent requests](https://docs.whop.com/developer/api/idempotency) · [List refunds](https://docs.whop.com/api-reference/refunds/list-refunds)
 
-### Scope and tradeoffs
+### Invoice scope
 
 Each fixture represents one issued USD invoice line, one customer and one meter, using daily contract boundaries and one merchant per journal. A batch includes immutable usage event IDs, units and service dates. The engine deduplicates identical deliveries, rejects conflicting evidence, and reproduces the issued total before calculating a change. Rate selection uses service date and terms known as of the review date. It accumulates fractional cents across the invoice line, then rounds half up. Customer IDs, meters and contracts are independent of the payment provider.
 
-SQLite keeps the journal and approvals atomic on a single machine. The reviewer is a local operator label. A shared deployment would need authenticated approval, authoritative imports of signed contract terms and invoice/payment mappings, and regularly scheduled reconciliation. Tax adjustments, mixed currencies, partially paid invoices, debit notes, and payout settlement are outside this version. In particular, collecting an open invoice for its corrected balance requires the invoicing system to consume the recorded credit.
+The reviewer is a local operator label. A shared deployment would need authenticated approval, authoritative imports of signed contract terms and invoice/payment mappings, and regularly scheduled reconciliation. Tax adjustments, mixed currencies, partially paid invoices, debit notes, and payout settlement are outside this version. In particular, collecting an open invoice for its corrected balance requires the invoicing system to consume the recorded credit.
 
 ## Workspace reservation demo
 
-A separate interactive example lets two agents compete for the remaining workspace budget. Inspect the winner's quote, publish a new price, and deliver usage twice to see the final charge of $0.53.
+In the interactive example, two agents compete for the last affordable run in a workspace.
 
-## Run locally
-Install stable Rust with Cargo and a C compiler (for bundled SQLite). From this directory:
+### Run locally
+
+Install stable Rust with Cargo and a C compiler for bundled SQLite. Run these commands from the project root.
 
     cargo test -- --nocapture
     cargo run
 
 Open http://127.0.0.1:8080. Activate Team, start two agents, publish price v2, then expand the admitted run and deliver final usage. Replay the event. For a fresh workspace, stop the process and run with a new database filename, e.g. `cargo run -- second.sqlite`.
 
-## Design decisions
-Each request opens its own SQLite connection. An immediate write transaction serializes admission with settlement. Available budget equals the workspace limit minus open holds and settled usage. Persisting declined decisions gives identical retries a stable outcome. A new attempt needs a new run ID. Final usage is one immutable pair of token counts per run. A conflicting replay fails.
+### Why reserve the maximum cost?
 
-Prices are integer microdollars per token. The model simulator permits at most 20,000 tokens in each direction. At v1 its maximum cost is 800,000 microdollars. Actual usage of 17,000 input and 12,000 output tokens at 10 and 30 microdollars costs 530,000. Settlement joins the version stored at admission, even after v2 doubles both rates. The explorer reads totals and details in one database snapshot.
+The simulator caps each run at 20,000 input and 20,000 output tokens. At v1 rates of 10 and 30 microdollars per token, one run can cost up to $0.80. With a $1 budget, admitting two would promise up to $1.60. Holding the maximum protects the budget, but can turn away work that would have fit at its eventual cost.
 
-## Failure and scale boundaries
-SQLite transactions roll back interrupted writes. A crash after inference and before settlement leaves the reservation open. The simulator allows the operator to redeliver final usage after restart. A live provider integration would need durable request IDs and reconciliation against provider usage before releasing ambiguous holds.
+In the demo, the admitted run uses 17,000 input and 12,000 output tokens. It settles for $0.53, releases its hold and leaves $0.47 available, even if v2 doubled both rates before settlement. The losing run ID keeps its original decline. A new attempt needs a new ID. The explorer reads totals and details in one database snapshot.
 
-This is a single-workspace loopback demo. Checkout and inference are simulated. SQLite serializes writers across the database. Separate workspace partitions could increase aggregate throughput while retaining one serialization point per budget. The contention test exercises one hot budget.
+A crash after inference and before settlement leaves the hold open. The simulator allows redelivery after restart. A live integration would need durable provider request IDs and usage reconciliation before releasing ambiguous holds. Separate workspace partitions could serve more independent budgets, but requests for one busy budget would still contend. Checkout and inference are simulated in this single-workspace loopback demo.
 
 ## Verify locally
 
