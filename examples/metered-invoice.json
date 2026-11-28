@@ -1,0 +1,13 @@
+{
+  "id": "inv_november", "customer": "fieldworks", "meter": "records_processed", "currency": "USD",
+  "period_start": "2026-11-01", "period_end_exclusive": "2026-12-01",
+  "issued_on": "2026-12-01", "issued_cents": 1500000,
+  "usage": [
+    {"id":"batch_001","service_date":"2026-11-14","units":400000000},
+    {"id":"batch_002","service_date":"2026-11-15","units":800000000}
+  ],
+  "rates":[
+    {"id":"agreement_v1","effective_on":"2026-11-01","recorded_on":"2026-10-20","cents_per_million":1250},
+    {"id":"signed_amendment_7","effective_on":"2026-11-15","recorded_on":"2026-12-02","cents_per_million":1000}
+  ]
+}
